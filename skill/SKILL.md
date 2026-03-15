@@ -1,27 +1,32 @@
 ---
 name: obs-recorder
-description: Use when the user wants to record online courses (Bilibili, etc.) using OBS. Handles automatic duration detection, browser source setup, recording control, batch recording, and post-processing compression. Trigger phrases include "录制课程", "录屏", "record course", "OBS录制".
+description: Use when the user wants to record online courses (Bilibili, etc.) using OBS, OR generate notes from recorded videos. Handles automatic duration detection, browser source setup, recording control, batch recording, post-processing compression, and video-to-notes generation (keyframe extraction + speech-to-text). Trigger phrases include "录制课程", "录屏", "record course", "OBS录制", "生成笔记", "转录视频", "视频笔记", "generate notes".
 ---
 
-# OBS 自动录制课程 Skill
+# OBS 自动录制课程 & 视频笔记生成 Skill
 
 ## Overview
 
-通过 OBS WebSocket + 内置浏览器源自动录制在线课程。支持自动探测时长、从头播放、批量录制、定时录制、录后压缩。
+两大功能：
+1. **录制**：通过 OBS WebSocket + 内置浏览器源自动录制在线课程
+2. **笔记生成**：输入录屏视频，智能提取关键帧 + 语音转文字，输出 Markdown 图文笔记
 
 ## 核心文件
 
 | 文件 | 用途 |
 |------|------|
-| `recorder.py` | 核心模块，`OBSRecorder` 类 |
-| `cli.py` | 命令行入口 |
+| `recorder.py` | 录制模块，`OBSRecorder` 类 |
+| `cli.py` | 录制命令行入口 |
+| `transcriber.py` | 笔记生成模块，`VideoTranscriber` 类 |
+| `note_cli.py` | 笔记生成命令行入口 |
 
 ## 安装
 
 ```bash
 git clone https://github.com/rediceb/obs-recorder.git
 cd obs-recorder
-pip3 install obsws-python requests beautifulsoup4
+pip3 install obsws-python requests beautifulsoup4 openai-whisper Pillow
+brew install ffmpeg  # 如未安装
 ```
 
 ### OBS 配置
@@ -41,13 +46,81 @@ cp skill/SKILL.md ~/.claude/skills/obs-recorder/SKILL.md
 
 - macOS（使用 AppleScript 通知 + `open -a OBS`）
 - OBS 已安装，WebSocket 已启用
-- OBS 场景中有名为"浏览器"的浏览器源（脚本会自动创建/复用）
-- Python 依赖：`obsws-python requests beautifulsoup4`
-- 压缩需要 `ffmpeg`
+- Python 依赖：`obsws-python requests beautifulsoup4 openai-whisper Pillow`
+- `ffmpeg` 用于压缩和关键帧提取
 
-## 使用方式
+## 笔记生成
 
-### 方式1：命令行调用
+### 命令行
+
+```bash
+cd obs-recorder
+
+# 处理单个视频（场景检测关键帧 + small 模型转录）
+python3 note_cli.py video.mov
+
+# 处理多个视频，合并为完整笔记
+python3 note_cli.py *.mov --merge
+
+# 指定输出目录
+python3 note_cli.py video.mov --output ./notes/
+
+# 使用固定间隔关键帧（不用场景检测）
+python3 note_cli.py video.mov --interval 30
+
+# 自定义prompt提升领域识别精度
+python3 note_cli.py video.mov --prompt "这是一门Python编程课程"
+
+# 使用更小的模型加速（牺牲精度）
+python3 note_cli.py video.mov --model base
+```
+
+### Python API
+
+```python
+from transcriber import VideoTranscriber
+
+vt = VideoTranscriber(whisper_model="small")
+
+# 处理单个视频
+result = vt.process("video.mov")
+# result = {title, frames, transcript, note_path, meta_path, ...}
+
+# 指定输出目录
+result = vt.process("video.mov", output_dir="./notes/")
+
+# 批量处理 + 合并笔记
+results = vt.process_batch(["ch1.mov", "ch2.mov"], merge=True)
+```
+
+### VideoTranscriber API
+
+#### `__init__(whisper_model="small", language="zh", device=None)`
+创建转录器。device 默认自动选择（macOS 用 MPS 加速）。
+
+#### `process(video_path, output_dir=None, interval=None, scene_threshold=0.3, initial_prompt=None, title=None)` → dict
+处理单个视频：提取关键帧 + 转录 + 生成笔记。返回包含 frames、transcript、note_path 等的 dict。
+
+#### `process_batch(video_paths, output_dir=None, merge=False, **kwargs)` → list[dict]
+批量处理。`merge=True` 时合并为完整课程笔记。
+
+#### `extract_keyframes(video_path, output_dir, interval=None, scene_threshold=0.3)` → list[dict]
+单独提取关键帧。`interval=None` 使用场景检测，否则固定间隔。自动 dhash 去重。
+
+#### `transcribe(video_path, initial_prompt=None)` → list[dict]
+单独转录音频。返回 `[{start, end, text}, ...]`。
+
+### 笔记输出
+
+处理后在输出目录生成：
+- `note.md` — Markdown 图文笔记（关键帧图片 + 对应时段转录文字）
+- `subtitle.txt` — 纯文字字幕
+- `meta.json` — 完整元数据（帧信息、转录段落、时间戳）
+- `frames/` — 关键帧图片
+
+## 录制
+
+### 命令行
 
 ```bash
 cd obs-recorder
@@ -65,7 +138,7 @@ python3 cli.py --url "URL" -d 600 --compress
 python3 cli.py --url "URL" --at 09:00
 ```
 
-### 方式2：Python API 调用（推荐 agent 使用）
+### Python API
 
 ```python
 from recorder import OBSRecorder, detect_duration
